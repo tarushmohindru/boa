@@ -241,7 +241,7 @@ macro_rules! timed {
 ///
 /// 1. Mark nodes as reachable.
 /// 2. Finalize the unreachable nodes.
-/// 3. Mark again because `Finalize::finalize` can potentially resurrect dead nodes.
+/// 3. Mark again, but only if `Finalize::finalize` could have resurrected dead nodes.
 /// 4. Sweep and drop all dead nodes.
 ///
 /// A better approach in a more concurrent structure may be to reorder.
@@ -280,17 +280,27 @@ impl Collector {
                 gc.stats.finalizing_collections += 1;
             }
 
-            timed!(gc.finalize_time, {
+            let must_mark_again = timed!(gc.finalize_time, {
                 // Finalize all the unreachable nodes.
                 // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
-                unsafe { Self::finalize(unreachables) }
+                unsafe { Self::finalize(&unreachables) }
             });
 
-            // Reuse the tracer's already allocated capacity.
-            let _final_unreachables = timed!(
-                gc.remark_time,
-                Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps)
-            );
+            // Release the memory before the second mark allocates its own lists.
+            drop(unreachables);
+
+            if must_mark_again {
+                #[cfg(feature = "gc-stats")]
+                {
+                    gc.stats.remarking_collections += 1;
+                }
+
+                // Reuse the tracer's already allocated capacity.
+                let _final_unreachables = timed!(
+                    gc.remark_time,
+                    Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps)
+                );
+            }
         }
 
         #[cfg(feature = "gc-stats")]
@@ -487,25 +497,52 @@ impl Collector {
         }
     }
 
+    /// Finalizes all the unreachable nodes.
+    ///
+    /// Returns `true` if one of the nodes still has a handle. In that case a node could be reachable
+    /// again, and the heap must be marked again before the sweep.
+    ///
     /// # Safety
     ///
     /// Passing a `strong` or a `weak` vec with invalid pointers will result in Undefined Behaviour.
-    unsafe fn finalize(unreachables: Unreachables) {
-        for node in unreachables.strong {
+    unsafe fn finalize(unreachables: &Unreachables) -> bool {
+        for node in &unreachables.strong {
             // SAFETY: The caller must ensure all pointers inside `unreachables.strong` are valid.
             let node_ref = unsafe { node.as_ref() };
             let run_finalizer_fn = node_ref.run_finalizer_fn();
 
             // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
             unsafe {
-                run_finalizer_fn(node);
+                run_finalizer_fn(*node);
             }
         }
-        for node in unreachables.weak {
+        for node in &unreachables.weak {
             // SAFETY: The caller must ensure all pointers inside `unreachables.weak` are valid.
             let node = unsafe { node.as_ref() };
             node.finalize_and_clear();
         }
+
+        // The caller can skip the second mark if the reference counts of all these nodes are zero.
+        //
+        // `mark_heap` can only find a node in two ways: the node is rooted, or something that is
+        // marked holds a handle to it (another node, the value of an ephemeron, or a weak map).
+        // Every handle is part of the reference count, and `is_rooted` is always `false` for a count
+        // of zero. Thus, with only zero counts, `mark_heap` would not mark any more nodes. A weak
+        // reference doesn't count, but upgrading it creates a handle that does.
+        //
+        // The counts are normally zero here: only unreachable nodes held handles to these nodes, and
+        // the loops above subtracted those handles. A count above zero doesn't prove that the node
+        // is reachable again, but then the second mark must decide.
+        unreachables.strong.iter().any(|node| {
+            // SAFETY: The caller must ensure all pointers inside `unreachables.strong` are valid.
+            let header = unsafe { &node.as_ref().header };
+            header.ref_count() > 0
+        }) || unreachables.weak.iter().any(|node| {
+            // SAFETY: The caller must ensure all pointers inside `unreachables.weak` are valid.
+            let header = unsafe { node.as_ref() }.header();
+            // A marked ephemeron is reachable. It is only in this list because its key is dead.
+            !header.is_marked() && header.ref_count() > 0
+        })
     }
 
     /// # Safety

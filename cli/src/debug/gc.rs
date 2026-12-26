@@ -30,6 +30,11 @@ fn stats(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue>
             Attribute::all(),
         )
         .property(
+            js_string!("remarkingCollections"),
+            stats.remarking_collections,
+            Attribute::all(),
+        )
+        .property(
             js_string!("totalBytesAllocated"),
             stats.total_bytes_allocated,
             Attribute::all(),

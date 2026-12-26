@@ -20,8 +20,13 @@ pub struct GcStats {
     /// Number of collections run.
     pub collections: u64,
     /// Number of collections that found unreachable objects and therefore also ran the
-    /// finalize and second mark phases.
+    /// finalize phase.
     pub finalizing_collections: u64,
+    /// Number of collections that also ran the second mark phase.
+    ///
+    /// A collection only needs this phase if an unreachable object still has a handle after the
+    /// finalize phase, for example because a finalizer saved one.
+    pub remarking_collections: u64,
     /// Total bytes allocated for `Gc` and `Ephemeron` values.
     pub total_bytes_allocated: u64,
     /// Total bytes freed by sweeps.
@@ -42,7 +47,7 @@ pub struct GcStats {
     pub finalize_time: Duration,
     /// Time spent in the second mark phase, which finds objects resurrected by finalizers.
     ///
-    /// This only increases in collections counted by `finalizing_collections`.
+    /// This only increases in collections counted by `remarking_collections`.
     pub remark_time: Duration,
     /// Time spent freeing unreachable objects.
     pub sweep_time: Duration,

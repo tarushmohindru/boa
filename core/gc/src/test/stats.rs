@@ -2,7 +2,10 @@ mod miri {
     use std::time::Duration;
 
     use super::super::run_test;
-    use crate::{Gc, GcBox, WeakGc, force_collect, internals::EphemeronBox, reset_stats, stats};
+    use crate::{
+        Gc, GcBox, WeakGc, force_collect, internals::EphemeronBox, reset_stats, stats,
+        test::finalizer::SavesChild,
+    };
 
     const COUNT: usize = 100;
     const GC_BOX_SIZE: usize = size_of::<GcBox<u64>>();
@@ -36,6 +39,7 @@ mod miri {
             let snapshot = stats();
             assert_eq!(snapshot.collections, 1);
             assert_eq!(snapshot.finalizing_collections, 0);
+            assert_eq!(snapshot.remarking_collections, 0);
             assert_eq!(snapshot.total_bytes_freed, 0);
             assert_eq!(snapshot.objects_swept, 0);
             assert_eq!(snapshot.bytes_allocated, COUNT * GC_BOX_SIZE);
@@ -92,14 +96,19 @@ mod miri {
         run_test(|| {
             let values = allocate(COUNT);
 
+            drop(Gc::new(SavesChild(Gc::new(1))));
             force_collect();
-            assert_eq!(stats().collections, 1);
+            drop(SavesChild::take_saved());
+            force_collect();
+            assert_eq!(stats().collections, 2);
+            assert_eq!(stats().remarking_collections, 1);
 
             reset_stats();
 
             let snapshot = stats();
             assert_eq!(snapshot.collections, 0);
             assert_eq!(snapshot.finalizing_collections, 0);
+            assert_eq!(snapshot.remarking_collections, 0);
             assert_eq!(snapshot.total_bytes_allocated, 0);
             assert_eq!(snapshot.total_bytes_freed, 0);
             assert_eq!(snapshot.objects_allocated, 0);
